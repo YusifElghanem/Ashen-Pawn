@@ -30,6 +30,57 @@ export type QueenAttackPattern =
   | 'checkmark_sigils'
   | 'sovereign_leap_slam';
 
+export type DifficultyPresetId = 'squire' | 'knight' | 'grandmaster' | 'nightmare' | 'custom';
+
+export interface DifficultySettings {
+  preset: DifficultyPresetId;
+  enemyDamageScale: number; // 0.25 - 2.5
+  enemyHpScale: number; // 0.4 - 2.5
+  enemySpeedScale: number; // 0.5 - 1.6 (higher = faster telegraphs & shorter cooldowns)
+  parryWindowSec: number; // 0.15 - 0.60
+  flaskCount: number; // 1 - 8
+  maxActiveEnemies: number; // 1 - 8
+}
+
+export const DIFFICULTY_PRESETS: Record<Exclude<DifficultyPresetId, 'custom'>, DifficultySettings> = {
+  squire: {
+    preset: 'squire',
+    enemyDamageScale: 0.6,
+    enemyHpScale: 0.75,
+    enemySpeedScale: 0.72,
+    parryWindowSec: 0.46,
+    flaskCount: 5,
+    maxActiveEnemies: 2,
+  },
+  knight: {
+    preset: 'knight',
+    enemyDamageScale: 1.0,
+    enemyHpScale: 1.0,
+    enemySpeedScale: 1.0,
+    parryWindowSec: 0.34,
+    flaskCount: 3,
+    maxActiveEnemies: 4,
+  },
+  grandmaster: {
+    preset: 'grandmaster',
+    enemyDamageScale: 1.35,
+    enemyHpScale: 1.3,
+    enemySpeedScale: 1.24,
+    parryWindowSec: 0.26,
+    flaskCount: 2,
+    maxActiveEnemies: 6,
+  },
+  nightmare: {
+    preset: 'nightmare',
+    enemyDamageScale: 1.75,
+    enemyHpScale: 1.6,
+    enemySpeedScale: 1.48,
+    parryWindowSec: 0.2,
+    flaskCount: 1,
+    maxActiveEnemies: 8,
+  },
+};
+
 export interface GridCoord {
   col: number;
   row: number;
@@ -37,10 +88,10 @@ export interface GridCoord {
 
 export interface HudSnapshot {
   phase: GamePhase;
+  paused: boolean;
+  difficulty: DifficultySettings;
   hp: number;
   maxHp: number;
-  stamina: number;
-  maxStamina: number;
   flasks: number;
   maxFlasks: number;
   souls: number;
@@ -55,6 +106,7 @@ export interface HudSnapshot {
   playerTile: GridCoord;
   canAttackLeftDiag: boolean;
   canAttackRightDiag: boolean;
+  adjacentEnemyCount: number;
   lockedTargetName: string | null;
   lockedTargetScreen: { x: number; y: number; visible: boolean } | null;
   boss: {

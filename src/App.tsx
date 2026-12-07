@@ -2,14 +2,14 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { GameHud } from './components/GameHud';
 import { soundEngine } from './game/audio';
 import { AshenPawnEngine } from './game/engine';
-import { HudSnapshot } from './game/types';
+import { DIFFICULTY_PRESETS, DifficultySettings, HudSnapshot } from './game/types';
 
 const INITIAL_HUD: HudSnapshot = {
   phase: 'title',
+  paused: false,
+  difficulty: { ...DIFFICULTY_PRESETS.knight },
   hp: 140,
   maxHp: 140,
-  stamina: 100,
-  maxStamina: 100,
   flasks: 3,
   maxFlasks: 3,
   souls: 0,
@@ -24,6 +24,7 @@ const INITIAL_HUD: HudSnapshot = {
   playerTile: { col: 3, row: 6 },
   canAttackLeftDiag: false,
   canAttackRightDiag: false,
+  adjacentEnemyCount: 0,
   lockedTargetName: null,
   lockedTargetScreen: null,
   boss: {
@@ -88,6 +89,14 @@ export default function App() {
     engineRef.current?.requestPointerLock();
   }, []);
 
+  const handleSetDifficulty = useCallback((next: DifficultySettings) => {
+    engineRef.current?.setDifficulty(next);
+  }, []);
+
+  const handleSetPaused = useCallback((paused: boolean) => {
+    engineRef.current?.setPaused(paused);
+  }, []);
+
   return (
     <main className="relative h-screen w-screen overflow-hidden bg-[#09090d]">
       {/* Dedicated isolated WebGL canvas container */}
@@ -109,6 +118,8 @@ export default function App() {
           onToggleMute={handleToggleMute}
           onShaderIntensityChange={handleShaderIntensity}
           onLockPointer={handleLockPointer}
+          onSetDifficulty={handleSetDifficulty}
+          onSetPaused={handleSetPaused}
         />
       )}
     </main>

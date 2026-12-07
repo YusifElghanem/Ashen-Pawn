@@ -20,6 +20,8 @@ import {
 import {
   BOARD_HALF,
   BOARD_SIZE,
+  DIFFICULTY_PRESETS,
+  DifficultySettings,
   EnemyAIState,
   GamePhase,
   GridCoord,
@@ -37,7 +39,35 @@ const _v2 = new THREE.Vector3();
 const _proj = new THREE.Vector3();
 const _rayMouse = new THREE.Vector2();
 
-const PARRY_WINDOW_DURATION = 0.34;
+const DIFFICULTY_STORAGE_KEY = 'ashen_pawn_difficulty_v1';
+
+function clampDifficulty(raw: Partial<DifficultySettings>): DifficultySettings {
+  const base =
+    raw.preset && raw.preset !== 'custom' && raw.preset in DIFFICULTY_PRESETS
+      ? DIFFICULTY_PRESETS[raw.preset]
+      : DIFFICULTY_PRESETS.knight;
+  return {
+    preset: raw.preset ?? base.preset,
+    enemyDamageScale: THREE.MathUtils.clamp(Number(raw.enemyDamageScale ?? base.enemyDamageScale), 0.25, 2.5),
+    enemyHpScale: THREE.MathUtils.clamp(Number(raw.enemyHpScale ?? base.enemyHpScale), 0.4, 2.5),
+    enemySpeedScale: THREE.MathUtils.clamp(Number(raw.enemySpeedScale ?? base.enemySpeedScale), 0.5, 1.6),
+    parryWindowSec: THREE.MathUtils.clamp(Number(raw.parryWindowSec ?? base.parryWindowSec), 0.15, 0.6),
+    flaskCount: Math.round(THREE.MathUtils.clamp(Number(raw.flaskCount ?? base.flaskCount), 1, 8)),
+    maxActiveEnemies: Math.round(THREE.MathUtils.clamp(Number(raw.maxActiveEnemies ?? base.maxActiveEnemies), 1, 8)),
+  };
+}
+
+function loadDifficultySettings(): DifficultySettings {
+  try {
+    const saved = window.localStorage.getItem(DIFFICULTY_STORAGE_KEY);
+    if (saved) {
+      return clampDifficulty(JSON.parse(saved) as Partial<DifficultySettings>);
+    }
+  } catch {
+    // Fallback cleanly if storage is unavailable
+  }
+  return { ...DIFFICULTY_PRESETS.knight };
+}
 
 type QueuedPlayerAction =
   | { type: 'step'; dc: number; dr: number }
@@ -248,9 +278,6 @@ export class AshenPawnEngine {
 
   private hp = 140;
   private maxHp = 140;
-  private stamina = 100;
-  private maxStamina = 100;
-  private staminaRegenDelay = 0;
   private flasks = 3;
   private maxFlasks = 3;
   private souls = 0;
@@ -265,8 +292,10 @@ export class AshenPawnEngine {
   private lockedEnemyId: number | null = null;
   private pointerLocked = false;
 
-  // Game flow
+  // Game flow & difficulty
+  private difficulty: DifficultySettings = loadDifficultySettings();
   private phase: GamePhase = 'title';
+  private paused = false;
   private elapsedSeconds = 0;
   private hitstopTimer = 0;
   private bossAwakened = false;
@@ -507,8 +536,8 @@ export class AshenPawnEngine {
     this.playerRig.bodyPivot.position.set(0, 0, 0);
     this.playerRig.bodyPivot.rotation.set(0, 0, 0);
 
+    this.maxFlasks = this.difficulty.flaskCount;
     this.hp = this.maxHp;
-    this.stamina = this.maxStamina;
     this.flasks = this.maxFlasks;
     this.souls = 0;
     this.parriesCount = 0;
@@ -523,6 +552,7 @@ export class AshenPawnEngine {
     this.camLookTarget.set(this.playerPos.x, 1.0, this.playerPos.z - 2.0);
 
     let nextId = 1;
+    const timeScale = 1 / this.difficulty.enemySpeedScale;
     const spawnPiece = (kind: PieceKind, col: number, row: number) => {
       const rig = buildEnemyPiece(kind, this.shaderIntensityRef);
       const wp = tileToWorld(col, row);
@@ -531,6 +561,8 @@ export class AshenPawnEngine {
       this.scene.add(rig.root);
 
       const st = PIECE_STATS[kind];
+      const scaledHp = Math.max(1, Math.round(st.hp * this.difficulty.enemyHpScale));
+      const scaledDamage = Math.max(1, Math.round(st.damage * this.difficulty.enemyDamageScale));
       this.enemies.push({
         id: nextId++,
         kind,
@@ -547,17 +579,17 @@ export class AshenPawnEngine {
         moveArcHeight: 0.8,
         pos: new THREE.Vector3(wp.x, 0, wp.z),
         yaw: Math.PI,
-        hp: st.hp,
-        maxHp: st.hp,
+        hp: scaledHp,
+        maxHp: scaledHp,
         poise: st.poise,
         maxPoise: st.poise,
         state: 'dormant',
         stateTimer: 0,
-        attackCooldown: 0.8 + Math.random() * 0.9,
+        attackCooldown: (0.8 + Math.random() * 0.9) * timeScale,
         hasDealtHit: false,
         aggroRange: st.aggro,
         attackRangeTiles: st.rangeTiles,
-        damage: st.damage,
+        damage: scaledDamage,
         soulsReward: st.souls,
         dissolve: 0,
         hitFlash: 0,
@@ -584,6 +616,7 @@ export class AshenPawnEngine {
     if (this.phase === 'gameover' || this.phase === 'victory') {
       this.spawnBoardEntities();
     }
+    this.paused = false;
     this.phase = 'playing';
     this.showBanner('THE EIGHTH RANK AWAITS', 'gold');
     this.pushHudSnapshot();
@@ -591,9 +624,59 @@ export class AshenPawnEngine {
 
   public restartGame(): void {
     soundEngine.startAmbience();
+    this.paused = false;
     this.spawnBoardEntities();
     this.phase = 'playing';
     this.showBanner('RISE AGAIN, ASHEN PAWN', 'gold');
+    this.pushHudSnapshot();
+  }
+
+  public setPaused(paused: boolean): void {
+    this.paused = paused;
+    if (paused) {
+      this.keys.clear();
+      this.guardHeld = false;
+      this.draggingCam = false;
+      if (this.playerState === 'guard') {
+        this.playerState = 'idle';
+      }
+      if (document.pointerLockElement === this.renderer.domElement) {
+        document.exitPointerLock?.();
+      }
+    }
+    this.pushHudSnapshot();
+  }
+
+  public setDifficulty(next: DifficultySettings): void {
+    const normalized = clampDifficulty(next);
+    const prevFlaskMax = this.difficulty.flaskCount;
+    this.difficulty = normalized;
+
+    try {
+      window.localStorage.setItem(DIFFICULTY_STORAGE_KEY, JSON.stringify(normalized));
+    } catch {
+      // Ignore storage write issues
+    }
+
+    this.maxFlasks = normalized.flaskCount;
+    const flaskDelta = this.maxFlasks - prevFlaskMax;
+    if (this.phase === 'title') {
+      this.flasks = this.maxFlasks;
+    } else {
+      this.flasks = Math.max(0, Math.min(this.maxFlasks, this.flasks + flaskDelta));
+    }
+
+    for (const e of this.enemies) {
+      const st = PIECE_STATS[e.kind];
+      e.damage = Math.max(1, Math.round(st.damage * normalized.enemyDamageScale));
+      if (e.state !== 'dead' && e.state !== 'dying') {
+        const hpRatio = e.maxHp > 0 ? e.hp / e.maxHp : 1;
+        const nextMax = Math.max(1, Math.round(st.hp * normalized.enemyHpScale));
+        e.maxHp = nextMax;
+        e.hp = Math.max(1, Math.min(nextMax, Math.round(nextMax * hpRatio)));
+      }
+    }
+
     this.pushHudSnapshot();
   }
 
@@ -606,7 +689,7 @@ export class AshenPawnEngine {
   }
 
   public requestPointerLock(): void {
-    if (this.phase !== 'playing') return;
+    if (this.phase !== 'playing' || this.paused) return;
     try {
       this.renderer.domElement.requestPointerLock?.();
     } catch {
@@ -654,12 +737,12 @@ export class AshenPawnEngine {
     return !this.getEnemyAtTile(targetCol, targetRow);
   }
 
-  private isFrontDiagonalAttackTile(targetCol: number, targetRow: number): boolean {
+  private isAdjacentAttackTile(targetCol: number, targetRow: number): boolean {
     if (!this.isInBounds(targetCol, targetRow)) return false;
     const dc = Math.abs(targetCol - this.playerCol);
-    const dr = targetRow - this.playerRow;
-    // Strictly front-diagonal only (row - 1 toward Rank 8)
-    return dr === -1 && dc === 1;
+    const dr = Math.abs(targetRow - this.playerRow);
+    // All 8 directions (orthogonal + all 4 diagonals)
+    return dc <= 1 && dr <= 1 && dc + dr > 0;
   }
 
   /**
@@ -712,11 +795,91 @@ export class AshenPawnEngine {
     return [0, wz >= 0 ? 1 : -1];
   }
 
+  private getCameraAlignedEightDir(rawDx: number, rawDz: number): [number, number] {
+    const sinY = Math.sin(this.camYaw);
+    const cosY = Math.cos(this.camYaw);
+    const wx = rawDx * cosY + rawDz * sinY;
+    const wz = -rawDx * sinY + rawDz * cosY;
+    const angle = Math.atan2(wz, wx);
+    const octant = Math.round(angle / (Math.PI / 4));
+    const dc = Math.round(Math.cos(octant * (Math.PI / 4)));
+    const dr = Math.round(Math.sin(octant * (Math.PI / 4)));
+    return [dc, dr];
+  }
+
+  private getHeldEightDir(): [number, number] | null {
+    let rawDx = 0;
+    let rawDz = 0;
+    if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) rawDz -= 1;
+    if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) rawDz += 1;
+    if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) rawDx -= 1;
+    if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) rawDx += 1;
+    if (rawDx === 0 && rawDz === 0) return null;
+    return this.getCameraAlignedEightDir(rawDx, rawDz);
+  }
+
+  private resolveOmniAttackTile(preferRawX: number, preferRawZ: number): GridCoord | null {
+    // 1. Explicit held WASD / Arrow direction (supports all 8 directions including diagonals)
+    const heldDir = this.getHeldEightDir();
+    if (heldDir) {
+      const c = this.playerCol + heldDir[0];
+      const r = this.playerRow + heldDir[1];
+      if (this.isInBounds(c, r)) return { col: c, row: r };
+    }
+
+    // 2. Camera-relative preferred direction if an enemy occupies it
+    const [prefDc, prefDr] = this.getCameraAlignedEightDir(preferRawX, preferRawZ);
+    const prefCol = this.playerCol + prefDc;
+    const prefRow = this.playerRow + prefDr;
+    if (this.isInBounds(prefCol, prefRow) && this.getEnemyAtTile(prefCol, prefRow)) {
+      return { col: prefCol, row: prefRow };
+    }
+
+    // 3. Hovered adjacent tile with an enemy
+    if (
+      this.hoveredTile &&
+      this.isAdjacentAttackTile(this.hoveredTile.col, this.hoveredTile.row) &&
+      this.getEnemyAtTile(this.hoveredTile.col, this.hoveredTile.row)
+    ) {
+      return { col: this.hoveredTile.col, row: this.hoveredTile.row };
+    }
+
+    // 4. Locked-on enemy if within 8-direction adjacent reach
+    const locked = this.getLockedEnemy();
+    if (locked && this.isAdjacentAttackTile(locked.col, locked.row)) {
+      return { col: locked.col, row: locked.row };
+    }
+
+    // 5. Any adjacent enemy in all 8 directions (prefer closest to preferred vector)
+    let bestTile: GridCoord | null = null;
+    let bestScore = -Infinity;
+    for (const [dc, dr] of ALL_EIGHT_DIRS) {
+      const nc = this.playerCol + dc;
+      const nr = this.playerRow + dr;
+      if (!this.isInBounds(nc, nr) || !this.getEnemyAtTile(nc, nr)) continue;
+      const dot = (dc * prefDc + dr * prefDr) / Math.max(1, Math.hypot(dc, dr) * Math.hypot(prefDc, prefDr));
+      if (dot > bestScore) {
+        bestScore = dot;
+        bestTile = { col: nc, row: nr };
+      }
+    }
+    if (bestTile) return bestTile;
+
+    // 6. Empty swing in preferred direction (or first in-bounds direction)
+    if (this.isInBounds(prefCol, prefRow)) return { col: prefCol, row: prefRow };
+    for (const [dc, dr] of ALL_EIGHT_DIRS) {
+      if (this.isInBounds(this.playerCol + dc, this.playerRow + dr)) {
+        return { col: this.playerCol + dc, row: this.playerRow + dr };
+      }
+    }
+    return null;
+  }
+
   private onKeyDown = (e: KeyboardEvent) => {
     const code = e.code;
     this.keys.add(code);
 
-    if (this.phase !== 'playing') return;
+    if (this.phase !== 'playing' || this.paused) return;
 
     // Orthogonal 1-square Pawn moves (no diagonals!)
     if (code === 'KeyW' || code === 'ArrowUp') {
@@ -732,11 +895,17 @@ export class AshenPawnEngine {
       const [dc, dr] = this.getCameraAlignedOrthoDir(1, 0);
       this.tryPlayerOrthoStep(dc, dr);
     } else if (code === 'KeyQ') {
-      // Front-Left Diagonal Attack
-      this.tryPlayerFrontDiagAttack(this.playerCol - 1, this.playerRow - 1, e.shiftKey);
+      // Attack (prefers Front-Left / held direction / any adjacent enemy in 8 directions)
+      const target = this.resolveOmniAttackTile(-1, -1);
+      if (target) this.tryPlayerAdjacentAttack(target.col, target.row, e.shiftKey);
     } else if (code === 'KeyE') {
-      // Front-Right Diagonal Attack
-      this.tryPlayerFrontDiagAttack(this.playerCol + 1, this.playerRow - 1, e.shiftKey);
+      // Attack (prefers Front-Right / held direction / any adjacent enemy in 8 directions)
+      const target = this.resolveOmniAttackTile(1, -1);
+      if (target) this.tryPlayerAdjacentAttack(target.col, target.row, e.shiftKey);
+    } else if (code === 'KeyF') {
+      // Universal 8-Direction Attack (prefers Forward / held direction / any adjacent enemy)
+      const target = this.resolveOmniAttackTile(0, -1);
+      if (target) this.tryPlayerAdjacentAttack(target.col, target.row, e.shiftKey);
     } else if (code === 'Space') {
       e.preventDefault();
       this.triggerDodgeHop();
@@ -775,12 +944,16 @@ export class AshenPawnEngine {
   }
 
   private onMouseDown = (e: MouseEvent) => {
-    if (this.phase !== 'playing') return;
+    if (this.phase !== 'playing' || this.paused) return;
     if (e.target !== this.renderer.domElement) return;
 
     soundEngine.startAmbience();
 
     if (e.button === 0) {
+      if (document.pointerLockElement === this.renderer.domElement) {
+        this.triggerHeal();
+        return;
+      }
       this.draggingCam = true;
       this.dragMoved = false;
       this.downMouseX = e.clientX;
@@ -801,22 +974,8 @@ export class AshenPawnEngine {
   };
 
   private onMouseUp = (e: MouseEvent) => {
-    if (this.phase === 'playing' && e.button === 0 && this.draggingCam && !this.dragMoved) {
-      // Pure click on the board -> execute highlighted tile move or front-diagonal attack!
-      const clicked = this.pickBoardTileFromEvent(e.clientX, e.clientY);
-      if (clicked) {
-        if (this.isOrthogonalStepValid(clicked.col, clicked.row)) {
-          this.tryPlayerOrthoStep(clicked.col - this.playerCol, clicked.row - this.playerRow);
-        } else if (this.isFrontDiagonalAttackTile(clicked.col, clicked.row)) {
-          this.tryPlayerFrontDiagAttack(clicked.col, clicked.row, e.shiftKey);
-        } else {
-          // Clicking another enemy locks onto it
-          const enemy = this.getEnemyAtTile(clicked.col, clicked.row);
-          if (enemy) {
-            this.lockedEnemyId = this.lockedEnemyId === enemy.id ? null : enemy.id;
-          }
-        }
-      }
+    if (this.phase === 'playing' && !this.paused && e.button === 0 && this.draggingCam && !this.dragMoved) {
+      this.triggerHeal();
     }
 
     if (e.button === 2) {
@@ -829,7 +988,7 @@ export class AshenPawnEngine {
   };
 
   private onMouseMove = (e: MouseEvent) => {
-    if (this.phase !== 'playing') return;
+    if (this.phase !== 'playing' || this.paused) return;
 
     if (document.pointerLockElement === this.renderer.domElement) {
       this.camYaw -= e.movementX * 0.0042;
@@ -871,7 +1030,7 @@ export class AshenPawnEngine {
   };
 
   private onWheel = (e: WheelEvent) => {
-    if (this.phase !== 'playing') return;
+    if (this.phase !== 'playing' || this.paused) return;
     this.camDistance = THREE.MathUtils.clamp(this.camDistance + e.deltaY * 0.008, 8.5, 21.0);
   };
 
@@ -948,16 +1107,13 @@ export class AshenPawnEngine {
     soundEngine.playRoll();
   }
 
-  private tryPlayerFrontDiagAttack(targetCol: number, targetRow: number, heavy: boolean): void {
+  private tryPlayerAdjacentAttack(targetCol: number, targetRow: number, heavy: boolean): void {
     if (this.playerState !== 'idle' && this.playerState !== 'guard') {
       if (this.playerState !== 'dead') this.queueAction({ type: 'diag', col: targetCol, row: targetRow, heavy });
       return;
     }
-    if (!this.isFrontDiagonalAttackTile(targetCol, targetRow)) return;
+    if (!this.isAdjacentAttackTile(targetCol, targetRow)) return;
 
-    const cost = heavy ? 26 : 16;
-    if (this.stamina < cost) return;
-    this.consumeStamina(cost);
     this.queuedAction = null;
 
     const dc = targetCol - this.playerCol;
@@ -978,6 +1134,7 @@ export class AshenPawnEngine {
 
     soundEngine.playSwing(heavy);
     this.spawnSlashArc(this.playerPos, this.playerYaw, heavy ? 0xffaa44 : 0xffd788, 3.6, heavy ? 1.2 : 1.0);
+    this.pushHudSnapshot();
   }
 
   private triggerDodgeHop(): void {
@@ -985,10 +1142,8 @@ export class AshenPawnEngine {
       if (this.playerState !== 'dead') this.queueAction({ type: 'dodge' });
       return;
     }
-    if (this.stamina < 16) return;
 
     this.queuedAction = null;
-    this.consumeStamina(20);
 
     // Check held WASD for orthogonal dodge hop direction
     let rawDx = 0;
@@ -1055,15 +1210,22 @@ export class AshenPawnEngine {
         this.playerRig.bodyPivot.rotation.x = 0;
       }
       this.playerState = 'guard';
-      this.playerParryWindow = PARRY_WINDOW_DURATION;
+      this.playerParryWindow = this.difficulty.parryWindowSec;
       soundEngine.playParryReady();
       this.pushHudSnapshot();
     }
   }
 
   private triggerHeal(): void {
-    if (this.playerState !== 'idle' && this.playerState !== 'guard') return;
+    const canCancelHopTail = this.playerState === 'hopping' && this.playerStateTimer < 0.08;
+    if (this.playerState !== 'idle' && this.playerState !== 'guard' && !canCancelHopTail) return;
     if (this.flasks <= 0 || this.hp >= this.maxHp) return;
+
+    if (canCancelHopTail) {
+      this.playerPos.set(this.playerToX, 0, this.playerToZ);
+      this.playerRig.bodyPivot.position.y = 0;
+      this.playerRig.bodyPivot.rotation.x = 0;
+    }
 
     this.flasks -= 1;
     this.hp = Math.min(this.maxHp, this.hp + 58);
@@ -1072,6 +1234,7 @@ export class AshenPawnEngine {
     this.playerStateTimer = 0.42;
     soundEngine.playHeal();
     this.spawnShockwaveRing(this.playerPos.x, this.playerPos.z, 2.4, 0.48, 0xfbbf24, false);
+    this.pushHudSnapshot();
   }
 
   private toggleLockOn(): void {
@@ -1101,11 +1264,6 @@ export class AshenPawnEngine {
       return null;
     }
     return found;
-  }
-
-  private consumeStamina(amount: number): void {
-    this.stamina = Math.max(0, this.stamina - amount);
-    this.staminaRegenDelay = 0.6;
   }
 
   // =========================================================================
@@ -1372,7 +1530,6 @@ export class AshenPawnEngine {
     // Timed Parry!
     if (parryable && this.playerState === 'guard' && this.playerParryWindow > 0 && attacker) {
       this.parriesCount += 1;
-      this.stamina = Math.min(this.maxStamina, this.stamina + 42);
       this.hitstopTimer = 0.11;
       this.camShake = 0.44;
       soundEngine.playParry();
@@ -1393,9 +1550,8 @@ export class AshenPawnEngine {
     }
 
     // Shield Guard mitigation
-    if (this.playerState === 'guard' && this.stamina > 8) {
+    if (this.playerState === 'guard') {
       const reduced = Math.max(3, Math.round(amount * 0.25));
-      this.consumeStamina(16);
       this.hp = Math.max(0, this.hp - reduced);
       this.camShake = 0.18;
       soundEngine.playBlock();
@@ -1411,7 +1567,7 @@ export class AshenPawnEngine {
 
     if (this.hp <= 0) {
       this.killPlayer();
-    } else if (this.playerState === 'idle' || this.playerState === 'guard') {
+    } else if (this.playerState === 'idle') {
       this.playerState = 'hitstun';
       this.playerStateDuration = 0.2;
       this.playerStateTimer = 0.2;
@@ -1485,19 +1641,6 @@ export class AshenPawnEngine {
   }
 
   private update(rawDt: number, elapsed: number): void {
-    if (this.bannerTimer > 0) {
-      this.bannerTimer -= rawDt;
-      if (this.bannerTimer <= 0) {
-        this.bannerState = null;
-      }
-    }
-
-    if (this.hitstopTimer > 0) {
-      this.hitstopTimer -= rawDt;
-      this.updateShaders(elapsed);
-      return;
-    }
-
     const dt = rawDt;
 
     if (this.phase === 'title') {
@@ -1510,6 +1653,25 @@ export class AshenPawnEngine {
         Math.cos(this.camYaw) * titleDist
       );
       this.camera.lookAt(this.camLookTarget);
+      this.updateShaders(elapsed);
+      return;
+    }
+
+    if (this.phase === 'playing' && this.paused) {
+      this.updateCamera(dt);
+      this.updateShaders(elapsed);
+      return;
+    }
+
+    if (this.bannerTimer > 0) {
+      this.bannerTimer -= rawDt;
+      if (this.bannerTimer <= 0) {
+        this.bannerState = null;
+      }
+    }
+
+    if (this.hitstopTimer > 0) {
+      this.hitstopTimer -= rawDt;
       this.updateShaders(elapsed);
       return;
     }
@@ -1551,14 +1713,6 @@ export class AshenPawnEngine {
       if (this.queuedActionTimer <= 0) {
         this.queuedAction = null;
       }
-    }
-
-    // Stamina regen
-    if (this.staminaRegenDelay > 0) {
-      this.staminaRegenDelay -= dt;
-    } else if (this.playerState === 'idle' || this.playerState === 'guard') {
-      const rate = this.playerState === 'guard' ? 14 : 36;
-      this.stamina = Math.min(this.maxStamina, this.stamina + rate * dt);
     }
 
     if (this.playerParryWindow > 0) {
@@ -1656,7 +1810,7 @@ export class AshenPawnEngine {
         const qa = this.queuedAction;
         this.queuedAction = null;
         if (qa.type === 'step') this.tryPlayerOrthoStep(qa.dc, qa.dr);
-        else if (qa.type === 'diag') this.tryPlayerFrontDiagAttack(qa.col, qa.row, qa.heavy);
+        else if (qa.type === 'diag') this.tryPlayerAdjacentAttack(qa.col, qa.row, qa.heavy);
         else if (qa.type === 'dodge') this.triggerDodgeHop();
       }
 
@@ -1773,7 +1927,7 @@ export class AshenPawnEngine {
     e.toX = dest.x;
     e.toZ = dest.z;
     e.moveAge = 0;
-    e.moveDuration = duration;
+    e.moveDuration = duration * Math.max(0.65, 1 / this.difficulty.enemySpeedScale);
     e.moveArcHeight = arcHeight;
     e.yaw = Math.atan2(-(dest.x - e.fromX), -(dest.z - e.fromZ));
     e.state = 'moving';
@@ -1839,22 +1993,24 @@ export class AshenPawnEngine {
       const dz = this.playerPos.z - e.pos.z;
       const angleToPlayer = Math.atan2(-dx, -dz);
 
+      const timeScale = 1 / this.difficulty.enemySpeedScale;
+
       if (e.state === 'staggered') {
         e.stateTimer -= dt;
         e.rig.bodyPivot.rotation.x = THREE.MathUtils.damp(e.rig.bodyPivot.rotation.x, 0.28, 10, dt);
         e.rig.bodyPivot.position.y = THREE.MathUtils.damp(e.rig.bodyPivot.position.y, -0.1, 10, dt);
         if (e.stateTimer <= 0) {
           e.state = 'idle';
-          e.attackCooldown = 0.75;
+          e.attackCooldown = 0.75 * timeScale;
         }
       } else if (e.kind === 'queen') {
         this.updateQueenBoss(e, dt, elapsed, angleToPlayer);
       } else {
         // Normal Staunton Pieces: strictly grid-based chess movements & attacks!
         if (e.state === 'dormant') {
-          if (distTiles * TILE_SIZE < e.aggroRange && activeCount < 4) {
+          if (distTiles * TILE_SIZE < e.aggroRange && activeCount < this.difficulty.maxActiveEnemies) {
             e.state = 'idle';
-            e.attackCooldown = 0.5 + Math.random() * 0.5;
+            e.attackCooldown = (0.5 + Math.random() * 0.5) * timeScale;
             activeCount++;
           }
         } else if (e.state === 'moving') {
@@ -1875,7 +2031,7 @@ export class AshenPawnEngine {
               this.spawnTileImpact(e.col, e.row, 0xe11d48, false);
             }
             e.state = 'idle';
-            e.attackCooldown = e.kind === 'pawn' ? 1.15 : 1.05;
+            e.attackCooldown = (e.kind === 'pawn' ? 1.15 : 1.05) * timeScale;
           }
         } else if (e.state === 'idle') {
           e.rig.bodyPivot.rotation.x = THREE.MathUtils.damp(e.rig.bodyPivot.rotation.x, 0, 10, dt);
@@ -1924,7 +2080,7 @@ export class AshenPawnEngine {
           e.rig.bodyPivot.rotation.x = THREE.MathUtils.damp(e.rig.bodyPivot.rotation.x, 0, 10, dt);
           if (e.stateTimer <= 0) {
             e.state = 'idle';
-            e.attackCooldown = 1.0 + Math.random() * 0.7;
+            e.attackCooldown = (1.0 + Math.random() * 0.7) * timeScale;
           }
         }
       }
@@ -1946,14 +2102,16 @@ export class AshenPawnEngine {
   private decideEnemyChessAction(e: EnemyEntity): void {
     const dc = this.playerCol - e.col;
     const dr = this.playerRow - e.row;
+    const timeScale = 1 / this.difficulty.enemySpeedScale;
 
     if (e.kind === 'pawn') {
       // Chess Black Pawn: attacks strictly on its 2 front-diagonal squares (+1 row, ±1 col)
       if (dr === 1 && Math.abs(dc) === 1) {
+        const windup = 0.7 * timeScale;
         e.state = 'windup';
-        e.stateTimer = 0.7;
+        e.stateTimer = windup;
         e.strikeTile = { col: this.playerCol, row: this.playerRow };
-        this.addTileTelegraph(this.playerCol, this.playerRow, 0.7, 0, true, true, 0xff4d6d);
+        this.addTileTelegraph(this.playerCol, this.playerRow, windup, 0, true, true, 0xff4d6d);
         return;
       }
       // Chess Black Pawn: advances strictly 1 square forward (+1 row) onto an empty square
@@ -1961,16 +2119,17 @@ export class AshenPawnEngine {
         this.startEnemyChessMove(e, e.col, e.row + 1, 0.26, 0.85);
         return;
       }
-      e.attackCooldown = 0.65;
+      e.attackCooldown = 0.65 * timeScale;
     } else if (e.kind === 'knight') {
       // Chess Knight: leaps in a 2x1 L-shape!
       const isLOffset =
         (Math.abs(dc) === 2 && Math.abs(dr) === 1) || (Math.abs(dc) === 1 && Math.abs(dr) === 2);
       if (isLOffset) {
+        const windup = 0.82 * timeScale;
         e.state = 'windup';
-        e.stateTimer = 0.82;
+        e.stateTimer = windup;
         e.strikeTile = { col: this.playerCol, row: this.playerRow };
-        this.addTileTelegraph(this.playerCol, this.playerRow, 0.82, 0, false, true, 0xff4d6d);
+        this.addTileTelegraph(this.playerCol, this.playerRow, windup, 0, false, true, 0xff4d6d);
         return;
       }
       let bestTile: GridCoord | null = null;
@@ -1988,7 +2147,7 @@ export class AshenPawnEngine {
       if (bestTile) {
         this.startEnemyChessMove(e, bestTile.col, bestTile.row, 0.44, 3.2);
       } else {
-        e.attackCooldown = 0.6;
+        e.attackCooldown = 0.6 * timeScale;
       }
     } else if (e.kind === 'bishop') {
       // Chess Bishop: attacks strictly along an unobstructed diagonal ray
@@ -1997,14 +2156,15 @@ export class AshenPawnEngine {
         const sz = Math.sign(dr);
         const ray = this.getChessRayTiles(e.col, e.row, sx, sz, e.id, true);
         if (ray.hitsPlayer && ray.tiles.length > 0) {
+          const windup = 0.88 * timeScale;
           e.state = 'windup';
-          e.stateTimer = 0.88;
+          e.stateTimer = windup;
           e.strikeTiles = ray.tiles;
           e.strikeTile = ray.tiles[ray.tiles.length - 1];
           for (let i = 0; i < ray.tiles.length; i++) {
             const tile = ray.tiles[i];
             const isTarget = i === ray.tiles.length - 1;
-            this.addTileTelegraph(tile.col, tile.row, 0.88, 0, true, isTarget, 0xc026d3);
+            this.addTileTelegraph(tile.col, tile.row, windup, 0, true, isTarget, 0xc026d3);
           }
           return;
         }
@@ -2015,7 +2175,7 @@ export class AshenPawnEngine {
         const steps = Math.abs(diagDest.col - e.col);
         this.startEnemyChessMove(e, diagDest.col, diagDest.row, 0.24 + steps * 0.05, 0.55);
       } else {
-        e.attackCooldown = 0.6;
+        e.attackCooldown = 0.6 * timeScale;
       }
     } else if (e.kind === 'rook') {
       // Chess Rook: attacks strictly along an unobstructed orthogonal rank or file
@@ -2024,14 +2184,15 @@ export class AshenPawnEngine {
         const sz = Math.sign(dr);
         const ray = this.getChessRayTiles(e.col, e.row, sx, sz, e.id, true);
         if (ray.hitsPlayer && ray.tiles.length > 0) {
+          const windup = 0.86 * timeScale;
           e.state = 'windup';
-          e.stateTimer = 0.86;
+          e.stateTimer = windup;
           e.strikeTiles = ray.tiles;
           e.strikeTile = ray.tiles[ray.tiles.length - 1];
           for (let i = 0; i < ray.tiles.length; i++) {
             const tile = ray.tiles[i];
             const isTarget = i === ray.tiles.length - 1;
-            this.addTileTelegraph(tile.col, tile.row, 0.86, 0, true, isTarget, 0xe11d48);
+            this.addTileTelegraph(tile.col, tile.row, windup, 0, true, isTarget, 0xe11d48);
           }
           return;
         }
@@ -2042,22 +2203,23 @@ export class AshenPawnEngine {
         const steps = Math.abs(orthoDest.col - e.col) + Math.abs(orthoDest.row - e.row);
         this.startEnemyChessMove(e, orthoDest.col, orthoDest.row, 0.26 + steps * 0.05, 0.45);
       } else {
-        e.attackCooldown = 0.6;
+        e.attackCooldown = 0.6 * timeScale;
       }
     } else if (e.kind === 'king') {
       // Chess King: steps 1 square in any 8 directions & captures the single adjacent player square
       if (Math.abs(dc) <= 1 && Math.abs(dr) <= 1) {
+        const windup = 0.84 * timeScale;
         e.state = 'windup';
-        e.stateTimer = 0.84;
+        e.stateTimer = windup;
         e.strikeTile = { col: this.playerCol, row: this.playerRow };
-        this.addTileTelegraph(this.playerCol, this.playerRow, 0.84, 0, false, true, 0xfbbf24);
+        this.addTileTelegraph(this.playerCol, this.playerRow, windup, 0, false, true, 0xfbbf24);
         return;
       }
       const kingStep = this.getRaySlideDestination(e, ALL_EIGHT_DIRS, 1, this.playerCol, this.playerRow);
       if (kingStep) {
         this.startEnemyChessMove(e, kingStep.col, kingStep.row, 0.34, 0.75);
       } else {
-        e.attackCooldown = 0.65;
+        e.attackCooldown = 0.65 * timeScale;
       }
     }
   }
@@ -2187,6 +2349,8 @@ export class AshenPawnEngine {
       return;
     }
 
+    const timeScale = 1 / this.difficulty.enemySpeedScale;
+
     if (q.state === 'moving') {
       q.moveAge += dt;
       const t = Math.min(1, q.moveAge / q.moveDuration);
@@ -2200,7 +2364,7 @@ export class AshenPawnEngine {
         q.rig.bodyPivot.position.y = 0;
         soundEngine.playMoveClack(true);
         q.state = 'idle';
-        q.attackCooldown = q.bossPhase === 2 ? 0.45 : 0.75;
+        q.attackCooldown = (q.bossPhase === 2 ? 0.45 : 0.75) * timeScale;
       }
       return;
     }
@@ -2218,7 +2382,8 @@ export class AshenPawnEngine {
     } else if (q.state === 'windup') {
       q.stateTimer -= dt;
       if (q.queenPattern === 'sovereign_leap_slam') {
-        const progress = 1 - Math.max(0, q.stateTimer) / 1.05;
+        const leapWindup = 1.05 * timeScale;
+        const progress = 1 - Math.max(0, q.stateTimer) / leapWindup;
         q.rig.bodyPivot.position.y = THREE.MathUtils.lerp(0, 5.6, Math.sin(progress * Math.PI * 0.5));
       } else {
         q.rig.bodyPivot.position.y = THREE.MathUtils.damp(q.rig.bodyPivot.position.y, 0.65, 8, dt);
@@ -2281,7 +2446,7 @@ export class AshenPawnEngine {
           q.rig.bodyPivot.rotation.x = 0;
           if ((q.state as EnemyAIState) !== 'staggered') {
             q.state = 'recover';
-            q.stateTimer = 0.88;
+            q.stateTimer = 0.88 * timeScale;
           }
         }
       } else if (q.queenPattern === 'eight_way_rays') {
@@ -2301,7 +2466,7 @@ export class AshenPawnEngine {
         }
         if (q.stateTimer <= 0) {
           q.state = 'recover';
-          q.stateTimer = 0.9;
+          q.stateTimer = 0.9 * timeScale;
         }
       } else if (q.queenPattern === 'checkmark_sigils') {
         if (!q.hasDealtHit) {
@@ -2310,7 +2475,7 @@ export class AshenPawnEngine {
         }
         if (q.stateTimer <= 0) {
           q.state = 'recover';
-          q.stateTimer = 0.75;
+          q.stateTimer = 0.75 * timeScale;
         }
       } else if (q.queenPattern === 'sovereign_leap_slam') {
         const p = 1 - Math.max(0, q.stateTimer) / 0.25;
@@ -2327,12 +2492,12 @@ export class AshenPawnEngine {
           this.spawnTileImpact(q.col, q.row, 0xff2b5c, true);
           this.spawnShockwaveRing(q.pos.x, q.pos.z, 13.5, 1.05, 0xff2b5c, true);
           if (Math.abs(this.playerCol - q.col) <= 1 && Math.abs(this.playerRow - q.row) <= 1) {
-            this.damagePlayer(38, q, false);
+            this.damagePlayer(Math.max(1, Math.round(38 * this.difficulty.enemyDamageScale)), q, false);
           }
         }
         if (q.stateTimer <= 0) {
           q.state = 'recover';
-          q.stateTimer = 1.65;
+          q.stateTimer = 1.65 * timeScale;
         }
       }
     } else if (q.state === 'recover') {
@@ -2340,7 +2505,7 @@ export class AshenPawnEngine {
       q.rig.bodyPivot.position.y = THREE.MathUtils.damp(q.rig.bodyPivot.position.y, 0, 8, dt);
       if (q.stateTimer <= 0) {
         q.state = 'idle';
-        q.attackCooldown = q.bossPhase === 2 ? 0.55 : 0.85;
+        q.attackCooldown = (q.bossPhase === 2 ? 0.55 : 0.85) * timeScale;
       }
     }
   }
@@ -2385,9 +2550,10 @@ export class AshenPawnEngine {
   private startQueenPattern(q: EnemyEntity, pattern: QueenAttackPattern): void {
     q.queenPattern = pattern;
     q.state = 'windup';
+    const timeScale = 1 / this.difficulty.enemySpeedScale;
 
     if (pattern === 'queen_glide_strike') {
-      const windup = q.bossPhase === 2 ? 0.72 : 0.86;
+      const windup = (q.bossPhase === 2 ? 0.72 : 0.86) * timeScale;
       q.stateTimer = windup;
       for (let i = 0; i < q.strikeTiles.length; i++) {
         const t = q.strikeTiles[i];
@@ -2395,7 +2561,8 @@ export class AshenPawnEngine {
         this.addTileTelegraph(t.col, t.row, windup, 0, true, isTarget, 0xff2b5c);
       }
     } else if (pattern === 'eight_way_rays') {
-      const windup = q.bossPhase === 2 ? 1.05 : 1.25;
+      const windup = (q.bossPhase === 2 ? 1.05 : 1.25) * timeScale;
+      const rayDmg = Math.max(1, Math.round(34 * this.difficulty.enemyDamageScale));
       q.stateTimer = windup;
       // Phase I alternates Rook Cross (orthogonal) and Bishop X (diagonal); Phase II unleashes all 8 Queen rays!
       q.queenRayDirs =
@@ -2408,11 +2575,12 @@ export class AshenPawnEngine {
       for (const [dx, dz] of q.queenRayDirs) {
         const ray = this.getChessRayTiles(q.col, q.row, dx, dz, q.id, false);
         for (const tile of ray.tiles) {
-          this.addTileTelegraph(tile.col, tile.row, windup, 34, true, false, 0xff2b5c);
+          this.addTileTelegraph(tile.col, tile.row, windup, rayDmg, true, false, 0xff2b5c);
         }
       }
     } else if (pattern === 'checkmark_sigils') {
-      const windup = 1.15;
+      const windup = 1.15 * timeScale;
+      const sigilDmg = Math.max(1, Math.round(30 * this.difficulty.enemyDamageScale));
       q.stateTimer = windup;
       const offsets =
         q.bossPhase === 2
@@ -2433,10 +2601,10 @@ export class AshenPawnEngine {
               [0, -1],
             ];
       for (const [ox, oz] of offsets) {
-        this.addTileTelegraph(this.playerCol + ox, this.playerRow + oz, windup, 30, false, false, 0xf43f5e);
+        this.addTileTelegraph(this.playerCol + ox, this.playerRow + oz, windup, sigilDmg, false, false, 0xf43f5e);
       }
     } else if (pattern === 'sovereign_leap_slam') {
-      q.stateTimer = 1.05;
+      q.stateTimer = 1.05 * timeScale;
       let landCol = 3;
       let landRow = 3;
       if (this.isTileOccupied(landCol, landRow, q.id)) {
@@ -2457,9 +2625,10 @@ export class AshenPawnEngine {
       q.toX = wp.x;
       q.toZ = wp.z;
 
+      const slamTelegraph = 1.3 * timeScale;
       for (let ox = -1; ox <= 1; ox++) {
         for (let oz = -1; oz <= 1; oz++) {
-          this.addTileTelegraph(landCol + ox, landRow + oz, 1.3, 0, false, false, 0xff2b5c);
+          this.addTileTelegraph(landCol + ox, landRow + oz, slamTelegraph, 0, false, false, 0xff2b5c);
         }
       }
     }
@@ -2487,15 +2656,15 @@ export class AshenPawnEngine {
         }
       }
 
-      for (const dc of [-1, 1]) {
+      for (const [dc, dr] of ALL_EIGHT_DIRS) {
         const nc = this.playerCol + dc;
-        const nr = this.playerRow - 1;
+        const nr = this.playerRow + dr;
         if (this.isInBounds(nc, nr)) {
           const enemy = this.getEnemyAtTile(nc, nr);
           if (enemy) {
             const isHovered = this.hoveredTile?.col === nc && this.hoveredTile?.row === nr;
             const idx = (nr * BOARD_SIZE + nc) * 4;
-            this.tileStateData[idx + 2] = isHovered ? 255 : 165;
+            this.tileStateData[idx + 2] = isHovered ? 255 : 175;
           }
         }
       }
@@ -2572,7 +2741,7 @@ export class AshenPawnEngine {
         const playerDist = Math.hypot(this.playerPos.x - r.originX, this.playerPos.z - r.originZ);
         if (Math.abs(playerDist - ringRad) < 1.05 && p > 0.08 && p < 0.92) {
           r.hitPlayer = true;
-          this.damagePlayer(34, null, false);
+          this.damagePlayer(Math.max(1, Math.round(34 * this.difficulty.enemyDamageScale)), null, false);
         }
       }
 
@@ -2738,13 +2907,21 @@ export class AshenPawnEngine {
 
     const canAttackLeftDiag = Boolean(this.getEnemyAtTile(this.playerCol - 1, this.playerRow - 1));
     const canAttackRightDiag = Boolean(this.getEnemyAtTile(this.playerCol + 1, this.playerRow - 1));
+    let adjacentEnemyCount = 0;
+    for (const [dc, dr] of ALL_EIGHT_DIRS) {
+      const nc = this.playerCol + dc;
+      const nr = this.playerRow + dr;
+      if (this.isInBounds(nc, nr) && this.getEnemyAtTile(nc, nr)) {
+        adjacentEnemyCount++;
+      }
+    }
 
     this.onHudUpdate({
       phase: this.phase,
+      paused: this.paused,
+      difficulty: { ...this.difficulty },
       hp: Math.ceil(this.hp),
       maxHp: this.maxHp,
-      stamina: Math.round(this.stamina),
-      maxStamina: this.maxStamina,
       flasks: this.flasks,
       maxFlasks: this.maxFlasks,
       souls: this.souls,
@@ -2754,11 +2931,15 @@ export class AshenPawnEngine {
       elapsedSeconds: this.elapsedSeconds,
       isGuarding: this.playerState === 'guard',
       parryActive: this.playerState === 'guard' && this.playerParryWindow > 0,
-      parryRatio: this.playerState === 'guard' ? Math.max(0, this.playerParryWindow / PARRY_WINDOW_DURATION) : 0,
+      parryRatio:
+        this.playerState === 'guard' && this.difficulty.parryWindowSec > 0
+          ? Math.max(0, this.playerParryWindow / this.difficulty.parryWindowSec)
+          : 0,
       isRolling: this.playerState === 'dodge_hop',
       playerTile: { col: this.playerCol, row: this.playerRow },
       canAttackLeftDiag,
       canAttackRightDiag,
+      adjacentEnemyCount,
       lockedTargetName: locked ? locked.name : null,
       lockedTargetScreen: lockedScreen,
       boss: {
