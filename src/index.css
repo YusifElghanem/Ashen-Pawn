@@ -1,0 +1,48 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --font-display: 'Cinzel', Georgia, serif;
+    --font-sans: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+    --font-mono: 'JetBrains Mono', ui-monospace, monospace;
+  }
+
+  html,
+  body,
+  #root {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background-color: #09090d;
+    color: #ede8df;
+    font-family: var(--font-sans);
+  }
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.font-mono-tabular {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+@keyframes soulsBannerIn {
+  0% {
+    opacity: 0;
+    letter-spacing: 0.38em;
+    transform: scale(0.96);
+  }
+  100% {
+    opacity: 1;
+    letter-spacing: 0.24em;
+    transform: scale(1);
+  }
+}
+
+.animate-souls-banner {
+  animation: soulsBannerIn 0.65s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}

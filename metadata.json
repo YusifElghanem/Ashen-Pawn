@@ -1,0 +1,6 @@
+{
+  "name": "Ashen Pawn — 3D Souls Chess",
+  "description": "A 3D Souls-like action game with custom GLSL shaders set on an obsidian chessboard. Play as the lone Pawn against the entire opposing army and defeat the Obsidian Queen boss.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
